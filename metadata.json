@@ -1,0 +1,6 @@
+{
+  "name": "CutDeck Studio",
+  "description": "Standalone browser-based multi-track voice and podcast audio editor with surgical waveform editing, analog console mastering, and client-side MP3 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

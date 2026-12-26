@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --studio-bg: #0b0b0e;
+  --studio-chassis: #131318;
+  --studio-panel: #17171d;
+  --studio-well: #0e0e12;
+  --studio-border: rgba(255, 255, 255, 0.075);
+  --studio-border-strong: rgba(255, 255, 255, 0.14);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #0b0b0e;
+  font-family: "Manrope", system-ui, -apple-system, sans-serif;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile console hairline scrollbar */
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) #0e0e12;
+}
+.studio-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.studio-scroll::-webkit-scrollbar-track {
+  background: #0e0e12;
+}
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  border: 2px solid #0e0e12;
+}
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Matte brushed studio surface helpers */
+.hardware-chassis {
+  background: linear-gradient(180deg, #16161c 0%, #111116 100%);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+
+.silicon-btn {
+  background: linear-gradient(180deg, #25252e 0%, #1b1b22 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 2px 4px rgba(0, 0, 0, 0.45);
+  transition: transform 90ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.silicon-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #2d2d37 0%, #202029 100%);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.silicon-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+
+/* Custom studio range sliders */
+input[type="range"].studio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].studio-range:focus-visible {
+  outline: none;
+}
+input[type="range"].studio-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #262630;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+input[type="range"].studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #f4f4f5 0%, #a1a1aa 100%);
+  border: 1px solid #18181b;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+}
+input[type="range"].studio-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: #262630;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+input[type="range"].studio-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #f4f4f5 0%, #a1a1aa 100%);
+  border: 1px solid #18181b;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+}
