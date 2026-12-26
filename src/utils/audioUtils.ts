@@ -1,4 +1,4 @@
-import type { Track, TrackColor } from '../types/studio';
+import type { GainPoint, Track, TrackColor } from '../types/studio';
 
 export const TRACK_COLOR_ORDER: TrackColor[] = ['orange', 'violet', 'rose', 'emerald', 'sky'];
 
@@ -234,7 +234,6 @@ export async function decodeAudioFileSafely(file: File): Promise<AudioBuffer> {
       }
     }
 
-    const copied = raw.slice(0);
     const buffer = await new Promise<AudioBuffer>((resolve, reject) => {
       let settled = false;
       const onSuccess = (decoded: AudioBuffer) => {
@@ -251,7 +250,7 @@ export async function decodeAudioFileSafely(file: File): Promise<AudioBuffer> {
       };
 
       try {
-        const maybePromise = ctx.decodeAudioData(copied, onSuccess, onError);
+        const maybePromise = ctx.decodeAudioData(raw, onSuccess, onError);
         if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
           (maybePromise as Promise<AudioBuffer>).then(onSuccess, onError);
         }
@@ -260,7 +259,7 @@ export async function decodeAudioFileSafely(file: File): Promise<AudioBuffer> {
       }
     });
 
-    if (!buffer || buffer.length === 0 || buffer.duration <= 0) {
+    if (!buffer || buffer.length === 0 || !Number.isFinite(buffer.duration) || buffer.duration <= 0) {
       throw new Error(`"${file.name}" contains no playable audio samples.`);
     }
 
@@ -424,3 +423,273 @@ export function createStandaloneAudioBuffer(
   }
   return buf;
 }
+
+/* ------------------------------------------------------------------ */
+/* Voice Automation / Gain Envelope Utilities                         */
+/* ------------------------------------------------------------------ */
+
+export const ENV_MIN_DB = -36;
+export const ENV_MAX_DB = 12;
+
+export function sortGainPoints(points: GainPoint[]): GainPoint[] {
+  return [...points].sort((a, b) => a.timeSec - b.timeSec);
+}
+
+/**
+ * Converts an envelope gain value in dB (-36 .. +12) to linear gain.
+ * Values at or below -35.5 dB smoothly reach true silence (0).
+ */
+export function envelopeDbToGain(db: number): number {
+  if (db <= ENV_MIN_DB + 0.5) return 0;
+  return Math.pow(10, clamp(db, ENV_MIN_DB, ENV_MAX_DB) / 20);
+}
+
+/**
+ * Evaluates the interpolated envelope dB value at any timeline timestamp.
+ * Uses linear interpolation in dB so fades sound smooth and musical.
+ */
+export function evaluateEnvelopeDb(points: GainPoint[], timeSec: number): number {
+  if (!points || points.length === 0) return 0;
+  if (points.length === 1) return clamp(points[0].gainDb, ENV_MIN_DB, ENV_MAX_DB);
+
+  if (timeSec <= points[0].timeSec) {
+    return clamp(points[0].gainDb, ENV_MIN_DB, ENV_MAX_DB);
+  }
+  const last = points[points.length - 1];
+  if (timeSec >= last.timeSec) {
+    return clamp(last.gainDb, ENV_MIN_DB, ENV_MAX_DB);
+  }
+
+  // Binary search for segment [points[lo], points[lo+1]]
+  let lo = 0;
+  let hi = points.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].timeSec <= timeSec) lo = mid;
+    else hi = mid;
+  }
+
+  const a = points[lo];
+  const b = points[hi];
+  const span = b.timeSec - a.timeSec;
+  if (span <= 0.0001) return clamp(b.gainDb, ENV_MIN_DB, ENV_MAX_DB);
+  const t = clamp((timeSec - a.timeSec) / span, 0, 1);
+  return clamp(a.gainDb + (b.gainDb - a.gainDb) * t, ENV_MIN_DB, ENV_MAX_DB);
+}
+
+export function evaluateEnvelopeGain(
+  points: GainPoint[],
+  timeSec: number,
+  enabled = true,
+): number {
+  if (!enabled || !points || points.length === 0) return 1;
+  return envelopeDbToGain(evaluateEnvelopeDb(points, timeSec));
+}
+
+/**
+ * Builds a compact string signature for envelope state so preview mixers rebuild only when changed.
+ */
+export function getEnvelopeSignature(points: GainPoint[], enabled: boolean): string {
+  if (!enabled || points.length === 0) return 'off';
+  return points.map((p) => `${p.timeSec.toFixed(2)}:${p.gainDb.toFixed(1)}`).join(',');
+}
+
+/**
+ * Ripples Gain Envelope points cleanly when a segment [cutStartSec..cutEndSec] is removed
+ * so automation stays locked to the spoken words after chopping or deleting clips.
+ */
+export function rippleEnvelopeForCut(
+  points: GainPoint[],
+  cutStartSec: number,
+  cutEndSec: number,
+  newDurationSec: number,
+): GainPoint[] {
+  if (!points || points.length === 0) return [];
+  const s = Math.min(cutStartSec, cutEndSec);
+  const e = Math.max(cutStartSec, cutEndSec);
+  const cutLen = e - s;
+  if (cutLen <= 0.001) return points;
+
+  const next: GainPoint[] = [];
+  for (const pt of points) {
+    if (pt.timeSec < s) {
+      next.push(pt);
+    } else if (pt.timeSec > e) {
+      next.push({
+        ...pt,
+        timeSec: clamp(pt.timeSec - cutLen, 0, Math.max(0, newDurationSec)),
+      });
+    }
+    // Points strictly inside [s..e] are dropped cleanly with the cut audio
+  }
+  return sortGainPoints(next);
+}
+
+/**
+ * Inserts 4 smooth ramp points to dip/duck a selected range [startSec..endSec] by `dipDb`
+ * (e.g. -14 dB to soften a cough, breath, or background noise without changing timing).
+ */
+export function insertDipRangeEnvelope(
+  existing: GainPoint[],
+  startSec: number,
+  endSec: number,
+  totalDurationSec: number,
+  dipDb = -14,
+  rampSec = 0.08,
+): GainPoint[] {
+  const s = clamp(Math.min(startSec, endSec), 0, totalDurationSec);
+  const e = clamp(Math.max(startSec, endSec), s + 0.04, totalDurationSec);
+  const safeRamp = Math.min(rampSec, Math.max(0.02, (e - s) * 0.25));
+  const outerStart = Math.max(0, s - safeRamp);
+  const outerEnd = Math.min(totalDurationSec, e + safeRamp);
+  const baselineStart = existing.length > 0 ? evaluateEnvelopeDb(existing, outerStart) : 0;
+  const baselineEnd = existing.length > 0 ? evaluateEnvelopeDb(existing, outerEnd) : 0;
+
+  const kept = existing.filter((p) => p.timeSec < outerStart - 0.01 || p.timeSec > outerEnd + 0.01);
+  const inserted: GainPoint[] = [
+    { id: createId('gp'), timeSec: outerStart, gainDb: Number(baselineStart.toFixed(1)) },
+    { id: createId('gp'), timeSec: s, gainDb: clamp(dipDb, ENV_MIN_DB, ENV_MAX_DB) },
+    { id: createId('gp'), timeSec: e, gainDb: clamp(dipDb, ENV_MIN_DB, ENV_MAX_DB) },
+    { id: createId('gp'), timeSec: outerEnd, gainDb: Number(baselineEnd.toFixed(1)) },
+  ];
+  return sortGainPoints([...kept, ...inserted]);
+}
+
+/**
+ * Scans actual AudioBuffer RMS energy to generate smooth Voice Automation points.
+ * - `mode === 'level'`: Auto-levels quiet/loud spoken phrases smoothly (-8 dB .. +9 dB)
+ * - `mode === 'duck'`: Keeps speech at 0 dB and smoothly ducks pauses/breaths down to -18 dB
+ */
+export function generateVoiceAutomation(
+  track: Track,
+  mode: 'level' | 'duck',
+): GainPoint[] {
+  const sortedClips = [...track.clips].sort((a, b) => a.startSec - b.startSec);
+  if (sortedClips.length === 0) return [];
+  const totalDur = Math.max(
+    0,
+    ...sortedClips.map((c) => c.startSec + c.durationSec),
+  );
+  if (totalDur <= 0.2) return [];
+
+  // Target ~180–260 analysis frames across the track (cap point count so UI remains super responsive)
+  const frameSec = clamp(totalDur / 220, 0.05, 0.25);
+  const frameCount = Math.max(2, Math.ceil(totalDur / frameSec));
+  const frameRmsDb = new Float32Array(frameCount);
+  frameRmsDb.fill(-96);
+
+  for (const clip of sortedClips) {
+    const sr = clip.buffer.sampleRate;
+    const len = clip.buffer.length;
+    const ch0 = clip.buffer.getChannelData(0);
+    const ch1 = clip.buffer.numberOfChannels > 1 ? clip.buffer.getChannelData(1) : null;
+
+    const firstFrame = clamp(Math.floor(clip.startSec / frameSec), 0, frameCount - 1);
+    const lastFrame = clamp(Math.ceil((clip.startSec + clip.durationSec) / frameSec), firstFrame, frameCount - 1);
+
+    for (let f = firstFrame; f <= lastFrame; f++) {
+      const fStartGlobal = f * frameSec;
+      const localStartSec = clamp(fStartGlobal - clip.startSec, 0, clip.durationSec);
+      const localEndSec = clamp(fStartGlobal + frameSec - clip.startSec, localStartSec, clip.durationSec);
+      const s0 = clamp(Math.floor(localStartSec * sr), 0, len);
+      const s1 = clamp(Math.ceil(localEndSec * sr), s0, len);
+      if (s1 <= s0) continue;
+
+      const stride = s1 - s0 > 2048 ? Math.ceil((s1 - s0) / 512) : 1;
+      let sumSq = 0;
+      let count = 0;
+      for (let i = s0; i < s1; i += stride) {
+        let v = ch0[i];
+        if (ch1) {
+          const v2 = ch1[i];
+          if (Math.abs(v2) > Math.abs(v)) v = v2;
+        }
+        sumSq += v * v;
+        count++;
+      }
+      if (count > 0) {
+        const rms = Math.sqrt(sumSq / count);
+        const db = rms > 0.00002 ? 20 * Math.log10(rms) : -96;
+        if (db > frameRmsDb[f]) frameRmsDb[f] = db;
+      }
+    }
+  }
+
+  // Estimate speech median loudness using frames louder than -45 dB
+  const speechDbs: number[] = [];
+  for (let f = 0; f < frameCount; f++) {
+    if (frameRmsDb[f] > -45 && frameRmsDb[f] < -1) speechDbs.push(frameRmsDb[f]);
+  }
+  if (speechDbs.length === 0) return [];
+  speechDbs.sort((a, b) => a - b);
+  const medianSpeechDb = speechDbs[Math.floor(speechDbs.length * 0.55)] ?? -20;
+
+  // Compute raw target gain dB per frame
+  const rawGainDb = new Float32Array(frameCount);
+  if (mode === 'duck') {
+    const breathFloorDb = Math.max(-50, medianSpeechDb - 19);
+    const duckDepthDb = -18;
+    for (let f = 0; f < frameCount; f++) {
+      rawGainDb[f] = frameRmsDb[f] < breathFloorDb ? duckDepthDb : 0;
+    }
+  } else {
+    // Auto Level: bring quiet speech up gently and tame loud peaks smoothly
+    const noiseIgnoreDb = Math.max(-52, medianSpeechDb - 24);
+    for (let f = 0; f < frameCount; f++) {
+      const d = frameRmsDb[f];
+      if (d < noiseIgnoreDb) {
+        rawGainDb[f] = 0; // Don't boost room hiss/silence
+      } else {
+        const diff = (medianSpeechDb - d) * 0.72;
+        rawGainDb[f] = clamp(diff, -8, 9);
+      }
+    }
+  }
+
+  // Smooth raw gains (3-tap weighted average)
+  const smoothed = new Float32Array(frameCount);
+  for (let f = 0; f < frameCount; f++) {
+    const prev = rawGainDb[Math.max(0, f - 1)];
+    const cur = rawGainDb[f];
+    const next = rawGainDb[Math.min(frameCount - 1, f + 1)];
+    smoothed[f] = prev * 0.25 + cur * 0.5 + next * 0.25;
+  }
+
+  // Simplify keyframes (Douglas-Peucker-style delta filter, cap ~56 nodes for crisp touch dragging)
+  const points: GainPoint[] = [];
+  const minDeltaDb = mode === 'duck' ? 2.5 : 1.3;
+  points.push({
+    id: createId('gp'),
+    timeSec: 0,
+    gainDb: Number(smoothed[0].toFixed(1)),
+  });
+
+  let lastEmittedDb = smoothed[0];
+  let lastEmittedFrame = 0;
+
+  for (let f = 1; f < frameCount - 1; f++) {
+    const val = smoothed[f];
+    const nextVal = smoothed[f + 1];
+    const changeFromLast = Math.abs(val - lastEmittedDb);
+    const isTransitionEdge = Math.abs(nextVal - val) > minDeltaDb * 0.7 && f - lastEmittedFrame >= 1;
+    if (changeFromLast >= minDeltaDb || (isTransitionEdge && Math.abs(val - lastEmittedDb) >= 0.8)) {
+      points.push({
+        id: createId('gp'),
+        timeSec: Number((f * frameSec).toFixed(2)),
+        gainDb: Number(clamp(val, ENV_MIN_DB, ENV_MAX_DB).toFixed(1)),
+      });
+      lastEmittedDb = val;
+      lastEmittedFrame = f;
+      if (points.length >= 58) break;
+    }
+  }
+
+  points.push({
+    id: createId('gp'),
+    timeSec: Number(totalDur.toFixed(2)),
+    gainDb: Number(smoothed[frameCount - 1].toFixed(1)),
+  });
+
+  return sortGainPoints(points);
+}
+

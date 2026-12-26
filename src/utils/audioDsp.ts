@@ -1,6 +1,12 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
 import type { MasteringSettings, Mp3Bitrate, PresetKey, Track } from '../types/studio';
-import { clamp, createStandaloneAudioBuffer, dbToGain, getTimelineDuration } from './audioUtils';
+import {
+  clamp,
+  createStandaloneAudioBuffer,
+  dbToGain,
+  evaluateEnvelopeGain,
+  getTimelineDuration,
+} from './audioUtils';
 
 export interface PresetDefinition {
   key: PresetKey;
@@ -17,36 +23,38 @@ export const PODCAST_PRESETS: PresetDefinition[] = [
   {
     key: 'podcast_pro',
     label: 'Podcast Pro',
-    settings: { gainDb: 1.5, warmth: 48, clarity: 58, comp: 54, noise: 38 },
+    settings: { gainDb: 0, warmth: 32, clarity: 30, comp: 34, noise: 45 },
   },
   {
     key: 'radio_voice',
     label: 'Radio Voice',
-    settings: { gainDb: 2.5, warmth: 78, clarity: 62, comp: 76, noise: 45 },
+    settings: { gainDb: 1.0, warmth: 58, clarity: 36, comp: 52, noise: 50 },
   },
   {
     key: 'clean_speech',
     label: 'Clean Speech',
-    settings: { gainDb: 0.5, warmth: 24, clarity: 46, comp: 34, noise: 62 },
+    settings: { gainDb: 0, warmth: 18, clarity: 24, comp: 22, noise: 68 },
   },
   {
     key: 'loud_crisp',
     label: 'Loud & Crisp',
-    settings: { gainDb: 3.5, warmth: 36, clarity: 82, comp: 80, noise: 40 },
+    settings: { gainDb: 1.5, warmth: 24, clarity: 48, comp: 56, noise: 52 },
   },
 ];
 
 export const DEFAULT_MASTERING: MasteringSettings = {
-  gainDb: 1.5,
-  warmth: 48,
-  clarity: 58,
-  comp: 54,
-  noise: 38,
+  gainDb: 0,
+  warmth: 32,
+  clarity: 30,
+  comp: 34,
+  noise: 45,
   fadeInSec: 0,
   fadeOutSec: 0,
   speed: 1.0,
   preservePitch: true,
   fxEnabled: true,
+  enhanceEnabled: false,
+  enhanceStrength: 55,
 };
 
 export interface MasteringGraphNodes {
@@ -58,6 +66,7 @@ export interface MasteringGraphNodes {
   presencePeak: BiquadFilterNode;
   deEsser: BiquadFilterNode;
   airShelf: BiquadFilterNode;
+  hissFilter: BiquadFilterNode;
   inputGain: GainNode;
   compressor: DynamicsCompressorNode;
   makeupGain: GainNode;
@@ -73,6 +82,7 @@ export function buildMasteringGraph(ctx: BaseAudioContext): MasteringGraphNodes 
 
   const rumbleFilter = ctx.createBiquadFilter();
   rumbleFilter.type = 'highpass';
+  rumbleFilter.frequency.value = 20;
   rumbleFilter.Q.value = 0.707;
 
   const warmthShelf = ctx.createBiquadFilter();
@@ -86,33 +96,40 @@ export function buildMasteringGraph(ctx: BaseAudioContext): MasteringGraphNodes 
 
   const presencePeak = ctx.createBiquadFilter();
   presencePeak.type = 'peaking';
-  presencePeak.frequency.value = 3100;
-  presencePeak.Q.value = 1.1;
+  presencePeak.frequency.value = 3000;
+  presencePeak.Q.value = 1.0;
 
+  // Targeted smooth de-esser centered on 6.2 kHz to tame harsh S/SH/CH spikes
   const deEsser = ctx.createBiquadFilter();
   deEsser.type = 'peaking';
-  deEsser.frequency.value = 6800;
-  deEsser.Q.value = 2.8;
+  deEsser.frequency.value = 6200;
+  deEsser.Q.value = 2.2;
 
   const airShelf = ctx.createBiquadFilter();
   airShelf.type = 'highshelf';
   airShelf.frequency.value = 10500;
 
+  // Gentle real-time high-frequency hiss/fizz smoothing filter (active in BOTH preview & export)
+  const hissFilter = ctx.createBiquadFilter();
+  hissFilter.type = 'lowpass';
+  hissFilter.frequency.value = 19500;
+  hissFilter.Q.value = 0.65;
+
   const inputGain = ctx.createGain();
 
   const compressor = ctx.createDynamicsCompressor();
-  compressor.attack.value = 0.012;
-  compressor.release.value = 0.16;
+  compressor.attack.value = 0.015;
+  compressor.release.value = 0.20;
 
   const makeupGain = ctx.createGain();
 
-  // Final brickwall safety limiter (-1.0 dB, ratio 20:1, fast attack)
+  // Soft-knee broadcast safety limiter (-1.5 dB, prevents crackle/clipping when peaks hit)
   const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -1.0;
-  limiter.knee.value = 0;
-  limiter.ratio.value = 20;
-  limiter.attack.value = 0.002;
-  limiter.release.value = 0.08;
+  limiter.threshold.value = -1.5;
+  limiter.knee.value = 6;
+  limiter.ratio.value = 12;
+  limiter.attack.value = 0.004;
+  limiter.release.value = 0.14;
 
   const masterGain = ctx.createGain();
   const output = ctx.createGain();
@@ -123,7 +140,8 @@ export function buildMasteringGraph(ctx: BaseAudioContext): MasteringGraphNodes 
   mudCut.connect(presencePeak);
   presencePeak.connect(deEsser);
   deEsser.connect(airShelf);
-  airShelf.connect(inputGain);
+  airShelf.connect(hissFilter);
+  hissFilter.connect(inputGain);
   inputGain.connect(compressor);
   compressor.connect(makeupGain);
   makeupGain.connect(limiter);
@@ -139,6 +157,7 @@ export function buildMasteringGraph(ctx: BaseAudioContext): MasteringGraphNodes 
     presencePeak,
     deEsser,
     airShelf,
+    hissFilter,
     inputGain,
     compressor,
     makeupGain,
@@ -156,11 +175,20 @@ export function applyMasteringSettings(
   masterDb: number,
   masterMuted: boolean,
   currentTime: number,
+  immediate = false,
 ): void {
   const smooth = 0.025;
   const set = (param: AudioParam, value: number) => {
+    if (immediate) {
+      param.value = value;
+      return;
+    }
     try {
-      param.cancelScheduledValues(currentTime);
+      // Avoid bare cancelScheduledValues() which resets the anchor and pops during knob drags
+      const holdParam = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => AudioParam };
+      if (typeof holdParam.cancelAndHoldAtTime === 'function') {
+        holdParam.cancelAndHoldAtTime(currentTime);
+      }
       param.setTargetAtTime(value, currentTime, smooth);
     } catch {
       param.value = value;
@@ -174,6 +202,7 @@ export function applyMasteringSettings(
     set(nodes.presencePeak.gain, 0);
     set(nodes.deEsser.gain, 0);
     set(nodes.airShelf.gain, 0);
+    set(nodes.hissFilter.frequency, 20000);
     set(nodes.inputGain.gain, 1);
     set(nodes.compressor.threshold, 0);
     set(nodes.compressor.ratio, 1);
@@ -184,34 +213,59 @@ export function applyMasteringSettings(
     const warmthNorm = clamp(settings.warmth / 100, 0, 1);
     const clarityNorm = clamp(settings.clarity / 100, 0, 1);
     const compNorm = clamp(settings.comp / 100, 0, 1);
+    const enhNorm = settings.enhanceEnabled ? clamp(settings.enhanceStrength / 100, 0, 1) : 0;
 
-    // Rumble high-pass: 25 Hz to 100 Hz
-    set(nodes.rumbleFilter.frequency, 25 + noiseNorm * 75);
+    // Rumble high-pass: 25..105 Hz (smoothly clears AC hum & desk thumps)
+    const baseHpf = 25 + noiseNorm * 70;
+    const enhHpf = enhNorm > 0 ? 75 + enhNorm * 35 : 0;
+    set(nodes.rumbleFilter.frequency, Math.max(baseHpf, enhHpf));
 
-    // Warmth low-shelf @ 135 Hz: up to +4.2 dB
-    set(nodes.warmthShelf.gain, warmthNorm * 4.2);
+    // Real-time hiss/fizz low-pass smoothing (always active in preview AND export)
+    const hissTarget = Math.min(
+      19500 - noiseNorm * 7200, // down to 12.3 kHz at NOISE 100%
+      enhNorm > 0 ? 16800 - enhNorm * 3000 : 19500, // gentle top sheen rolloff on Enhance
+    );
+    set(nodes.hissFilter.frequency, clamp(hissTarget, 11500, 19500));
 
-    // Clarity chain
-    set(nodes.mudCut.gain, -clarityNorm * 2.6); // cut boxiness @ 260 Hz
-    set(nodes.presencePeak.gain, clarityNorm * 5.0); // boost vocal clarity @ 3.1 kHz
-    set(nodes.deEsser.gain, -clarityNorm * 2.2); // gentle de-esser @ 6.8 kHz
-    set(nodes.airShelf.gain, clarityNorm * 2.8); // air shelf @ 10.5 kHz
+    // Blend curves with soft max-dominant math so Clarity + Enhance never double-stack into hiss!
+    const effWarmth = Math.min(1, Math.max(warmthNorm, enhNorm * 0.7) + Math.min(warmthNorm, enhNorm * 0.7) * 0.25);
+    const effClarity = Math.min(1, Math.max(clarityNorm, enhNorm * 0.8) + Math.min(clarityNorm, enhNorm * 0.8) * 0.2);
+    const effDeEss = Math.min(1, Math.max(clarityNorm, enhNorm, noiseNorm * 0.65));
+
+    // Warmth low-shelf @ 135 Hz: max +3.5 dB (rich voice body, zero boom)
+    set(nodes.warmthShelf.gain, clamp(effWarmth * 3.5, 0, 3.5));
+
+    // Gentle mud cut @ 260 Hz (removes boxiness cleanly)
+    set(nodes.mudCut.gain, clamp(-effClarity * 3.0 - enhNorm * 0.8, -4.0, 0));
+
+    // Presence @ 3.0 kHz: capped strictly at +3.6 dB (zero harshness or hiss amplification)
+    set(nodes.presencePeak.gain, clamp(effClarity * 3.2, 0, 3.6));
+
+    // Strong, smooth de-esser @ 6.2 kHz (tames sharp S / SH / CH spikes)
+    set(nodes.deEsser.gain, clamp(-effDeEss * 4.8, -5.2, 0));
+
+    // Gentle air shelf @ 10.5 kHz: max +1.8 dB (attenuated further when NOISE knob is high)
+    const airGain = effClarity * 1.8 * (1 - noiseNorm * 0.45);
+    set(nodes.airShelf.gain, clamp(airGain, 0, 1.8));
 
     // Input gain (-12 to +12 dB)
     set(nodes.inputGain.gain, dbToGain(clamp(settings.gainDb, -12, 12)));
 
-    // Compressor: threshold -10 to -28 dB, ratio 1.4:1 to 6.5:1, soft knee, auto makeup
-    if (compNorm < 0.01) {
+    // Calibrated vocal compressor + non-stacking makeup boost (prevents pumping room noise into limiter!)
+    const combinedComp = Math.min(1, Math.max(compNorm, enhNorm * 0.85) + Math.min(compNorm, enhNorm) * 0.15);
+    if (combinedComp < 0.01) {
       set(nodes.compressor.threshold, 0);
       set(nodes.compressor.ratio, 1);
       set(nodes.compressor.knee, 0);
       set(nodes.makeupGain.gain, 1);
     } else {
-      set(nodes.compressor.threshold, -10 - compNorm * 18);
-      set(nodes.compressor.ratio, 1.4 + compNorm * 5.1);
-      set(nodes.compressor.knee, 18 + compNorm * 12);
-      // Auto makeup gain proportional to compression intensity
-      const makeupDb = compNorm * 5.4;
+      const thresh = -10 - combinedComp * 12; // -10 dB down to -22 dB (never crushes to -36 dB!)
+      const ratio = 1.5 + combinedComp * 2.7; // 1.5:1 up to 4.2:1 (smooth broadcast glue)
+      const knee = 20 + combinedComp * 10;
+      const makeupDb = clamp(Math.max(compNorm * 2.6, enhNorm * 4.5), 0, 4.8);
+      set(nodes.compressor.threshold, clamp(thresh, -24, 0));
+      set(nodes.compressor.ratio, clamp(ratio, 1, 5));
+      set(nodes.compressor.knee, clamp(knee, 0, 36));
       set(nodes.makeupGain.gain, dbToGain(makeupDb));
     }
   }
@@ -227,17 +281,21 @@ export function applyMasteringSettings(
 export async function mixTracksToAudioBuffer(
   tracks: Track[],
   sampleRate = 44100,
+  forceChannels: 1 | 2 = 2,
+  applyEnvelopes = true,
 ): Promise<AudioBuffer> {
   const duration = getTimelineDuration(tracks);
   if (tracks.length === 0 || duration <= 0.005) {
     return createStandaloneAudioBuffer(
-      [new Float32Array(sampleRate), new Float32Array(sampleRate)],
+      forceChannels === 1
+        ? [new Float32Array(sampleRate)]
+        : [new Float32Array(sampleRate), new Float32Array(sampleRate)],
       sampleRate,
     );
   }
 
   const totalFrames = Math.max(1, Math.ceil(duration * sampleRate));
-  const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
+  const offline = new OfflineAudioContext(forceChannels, totalFrames, sampleRate);
   const hasSolo = tracks.some((t) => t.solo);
 
   for (const track of tracks) {
@@ -246,7 +304,27 @@ export async function mixTracksToAudioBuffer(
     if (trackGainVal <= 0) continue;
 
     const gainNode = offline.createGain();
-    gainNode.gain.value = trackGainVal;
+    const envPoints = track.gainEnvelope ?? [];
+    if (applyEnvelopes && track.envelopeEnabled && envPoints.length > 0) {
+      // Sample smooth dB-interpolated curve points onto Web Audio GainParam
+      const stepSec = Math.max(0.02, Math.min(0.06, duration / 800));
+      gainNode.gain.setValueAtTime(
+        trackGainVal * evaluateEnvelopeGain(envPoints, 0, true),
+        0,
+      );
+      for (let t = stepSec; t < duration; t += stepSec) {
+        gainNode.gain.linearRampToValueAtTime(
+          trackGainVal * evaluateEnvelopeGain(envPoints, t, true),
+          t,
+        );
+      }
+      gainNode.gain.linearRampToValueAtTime(
+        trackGainVal * evaluateEnvelopeGain(envPoints, duration, true),
+        duration,
+      );
+    } else {
+      gainNode.gain.value = trackGainVal;
+    }
 
     const panner =
       typeof offline.createStereoPanner === 'function' ? offline.createStereoPanner() : null;
@@ -271,7 +349,8 @@ export async function mixTracksToAudioBuffer(
 }
 
 /**
- * Gentle downward noise gate used during export when noise knob > 0.
+ * Smooth, sample-rate-independent downward noise expander used during export when noise knob > 0.
+ * Reduces quiet room hiss/breath tails gently without harsh gating clicks or pumping.
  */
 export function applyDownwardNoiseGate(buffer: AudioBuffer, noisePercent: number): AudioBuffer {
   const norm = clamp(noisePercent / 100, 0, 1);
@@ -280,10 +359,12 @@ export function applyDownwardNoiseGate(buffer: AudioBuffer, noisePercent: number
   const sr = buffer.sampleRate;
   const len = buffer.length;
   const chCount = buffer.numberOfChannels;
-  const threshold = dbToGain(-52 + norm * 16); // -52 dB up to -36 dB
-  const floorGain = 1 - norm * 0.52; // gentle reduction (never harsh chopping)
-  const attackCoeff = Math.exp(-1 / (0.008 * sr));
-  const releaseCoeff = Math.exp(-1 / (0.095 * sr));
+  const threshold = dbToGain(-56 + norm * 14); // -56 dB up to -42 dB (never cuts quiet words)
+  const floorGain = dbToGain(-(4 + norm * 10)); // smooth -4 dB to -14 dB attenuation
+  const envAttackCoeff = Math.exp(-1 / (0.006 * sr));
+  const envReleaseCoeff = Math.exp(-1 / (0.14 * sr));
+  const gainAttackCoeff = Math.exp(-1 / (0.005 * sr)); // fast open so speech starts cleanly
+  const gainReleaseCoeff = Math.exp(-1 / (0.18 * sr)); // slow smooth close (zero choppy buzzing)
 
   const outChannels: Float32Array[] = [];
   const srcChannels: Float32Array[] = [];
@@ -303,13 +384,24 @@ export function applyDownwardNoiseGate(buffer: AudioBuffer, noisePercent: number
     }
 
     if (peak > env) {
-      env = attackCoeff * env + (1 - attackCoeff) * peak;
+      env = envAttackCoeff * env + (1 - envAttackCoeff) * peak;
     } else {
-      env = releaseCoeff * env + (1 - releaseCoeff) * peak;
+      env = envReleaseCoeff * env + (1 - envReleaseCoeff) * peak;
     }
 
-    const targetGain = env < threshold ? Math.max(floorGain, (env / threshold) * (1 - floorGain) + floorGain) : 1;
-    gain = targetGain > gain ? 0.02 * targetGain + 0.98 * gain : 0.004 * targetGain + 0.996 * gain;
+    // Soft quadratic expander curve below threshold
+    let targetGain = 1;
+    if (env < threshold) {
+      const ratio = clamp(env / threshold, 0, 1);
+      const smoothCurve = ratio * ratio;
+      targetGain = floorGain + smoothCurve * (1 - floorGain);
+    }
+
+    if (targetGain > gain) {
+      gain = gainAttackCoeff * gain + (1 - gainAttackCoeff) * targetGain;
+    } else {
+      gain = gainReleaseCoeff * gain + (1 - gainReleaseCoeff) * targetGain;
+    }
 
     for (let ch = 0; ch < chCount; ch++) {
       outChannels[ch][i] = srcChannels[ch][i] * gain;
@@ -336,14 +428,15 @@ export async function wsolaTimeStretch(
   const inLen = buffer.length;
   const outLen = Math.max(1, Math.round(inLen / safeSpeed));
 
-  const windowSize = Math.max(512, Math.round(sr * 0.032)); // 32ms Hann window
-  const synthesisHop = Math.round(windowSize / 2); // 50% overlap
+  const windowSize = Math.max(512, Math.round(sr * 0.032) & ~1); // Even 32ms periodic Hann window (COLA-exact)
+  const synthesisHop = windowSize >> 1; // Exact 50% overlap
   const analysisHop = synthesisHop * safeSpeed;
-  const searchRadius = Math.round(sr * 0.012); // +/- 12ms similarity search window
+  const searchRadius = Math.round(sr * 0.015); // +/- 15ms covers pitch periods down to ~66 Hz
 
+  // Periodic Hann window satisfies w[i] + w[i + synthesisHop] === 1.000000 identically
   const hann = new Float32Array(windowSize);
   for (let i = 0; i < windowSize; i++) {
-    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (windowSize - 1)));
+    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / windowSize));
   }
 
   const inChannels: Float32Array[] = [];
@@ -355,32 +448,61 @@ export async function wsolaTimeStretch(
     outChannels.push(new Float32Array(outLen + windowSize));
   }
 
+  // Mono downmix reference for stereo-coherent phase matching (prevents L/R drift)
+  const refSignal =
+    numChannels > 1
+      ? (() => {
+          const mono = new Float32Array(inLen);
+          const l = inChannels[0];
+          const r = inChannels[1];
+          for (let i = 0; i < inLen; i++) mono[i] = 0.5 * (l[i] + r[i]);
+          return mono;
+        })()
+      : inChannels[0];
+
   let outPos = 0;
   let frameIndex = 0;
-  let prevReadEnd = 0;
+  let prevBestIn = 0;
 
   while (outPos < outLen) {
     const nominalIn = Math.round(frameIndex * analysisHop);
-    let bestIn = clamp(nominalIn, 0, Math.max(0, inLen - windowSize));
+    const maxStart = Math.max(0, inLen - windowSize);
+    let bestIn = clamp(nominalIn, 0, maxStart);
 
     if (frameIndex > 0 && inLen > windowSize + searchRadius * 2) {
-      const refStart = clamp(prevReadEnd - synthesisHop, 0, inLen - synthesisHop);
+      // CRITICAL WSOLA ALIGNMENT:
+      // The FIRST half of the new frame [bestIn .. bestIn + synthesisHop] MUST match
+      // the SECOND (natural continuation) half of the previous frame [prevBestIn + synthesisHop .. prevBestIn + windowSize]!
+      const refStart = clamp(prevBestIn + synthesisHop, 0, maxStart);
       const searchStart = Math.max(0, nominalIn - searchRadius);
-      const searchEnd = Math.min(inLen - windowSize, nominalIn + searchRadius);
+      const searchEnd = Math.min(maxStart, nominalIn + searchRadius);
 
-      let bestCorr = -Infinity;
-      const corrStep = 4; // Downsampled cross-correlation for fast real-time mobile speed
-      const corrLen = Math.min(synthesisHop, windowSize);
-      const in0 = inChannels[0];
+      // Compute reference energy first; skip search in true silence to avoid random jumps
+      const corrLen = synthesisHop;
+      let refEnergy = 0;
+      for (let k = 0; k < corrLen; k++) {
+        const rv = refSignal[refStart + k];
+        refEnergy += rv * rv;
+      }
 
-      for (let cand = searchStart; cand <= searchEnd; cand += 2) {
-        let corr = 0;
-        for (let k = 0; k < corrLen; k += corrStep) {
-          corr += in0[refStart + k] * in0[cand + k];
-        }
-        if (corr > bestCorr) {
-          bestCorr = corr;
-          bestIn = cand;
+      if (refEnergy > 1e-6) {
+        let bestCorr = -Infinity;
+        // Full-sample search across the overlap region gives studio-clean phase lock with zero 20ms buzz
+        for (let cand = searchStart; cand <= searchEnd; cand++) {
+          let dot = 0;
+          let candEnergy = 0;
+          for (let k = 0; k < corrLen; k += 2) {
+            const rv = refSignal[refStart + k];
+            const cv = refSignal[cand + k];
+            dot += rv * cv;
+            candEnergy += cv * cv;
+          }
+          if (candEnergy <= 1e-7) continue;
+          const corr = dot / Math.sqrt(candEnergy);
+          if (corr > bestCorr) {
+            bestCorr = corr;
+            bestIn = cand;
+          }
         }
       }
     }
@@ -396,7 +518,7 @@ export async function wsolaTimeStretch(
       }
     }
 
-    prevReadEnd = bestIn + synthesisHop;
+    prevBestIn = bestIn;
     outPos += synthesisHop;
     frameIndex++;
 
@@ -543,10 +665,13 @@ export async function exportProjectToMp3(
     }
   }
 
-  if (settings.fxEnabled && settings.noise > 2) {
-    onProgress({ percent: 38, stage: 'Applying noise gate…' });
+  const effectiveNoiseGate = settings.fxEnabled
+    ? Math.max(settings.noise, settings.enhanceEnabled ? Math.round(settings.enhanceStrength * 0.8) : 0)
+    : 0;
+  if (effectiveNoiseGate > 2) {
+    onProgress({ percent: 38, stage: 'Enhancing voice & gating noise…' });
     await new Promise((r) => setTimeout(r, 0));
-    working = applyDownwardNoiseGate(working, settings.noise);
+    working = applyDownwardNoiseGate(working, effectiveNoiseGate);
   }
 
   onProgress({ percent: 46, stage: 'Mastering audio…' });
@@ -554,7 +679,7 @@ export async function exportProjectToMp3(
   const src = offline.createBufferSource();
   src.buffer = working;
   const graph = buildMasteringGraph(offline);
-  applyMasteringSettings(graph, settings, masterDb, masterMuted, 0);
+  applyMasteringSettings(graph, settings, masterDb, masterMuted, 0, true);
   src.connect(graph.input);
   graph.output.connect(offline.destination);
   src.start(0);

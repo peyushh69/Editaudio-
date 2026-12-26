@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Download,
   Gauge,
+  Mic2,
   Plus,
-  Sliders,
   Sparkles,
   Upload,
   Waves,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import type {
   CutRange,
+  GainPoint,
   MasteringSettings,
   MobileTab,
   Mp3Bitrate,
@@ -22,22 +24,26 @@ import type {
 } from './types/studio';
 import {
   TRACK_COLOR_ORDER,
-  TRACK_PALETTES,
   audioBufferToWavBlob,
   clamp,
   cleanTrackName,
   createId,
+  dbToGain,
   decodeAudioFileSafely,
+  evaluateEnvelopeGain,
   formatDb,
+  formatTimeHundredths,
+  generateVoiceAutomation,
   getAudioContextConstructor,
+  getEnvelopeSignature,
   getTimelineDuration,
+  insertDipRangeEnvelope,
 } from './utils/audioUtils';
 import {
   chopAndJoinTracks,
   computeAutoLevelTracks,
   deleteClipAndJoin,
   joinAllClipsOnTrack,
-  removeSilencesFromTrack,
   splitTrackAtTime,
 } from './utils/audioEditing';
 import {
@@ -50,14 +56,14 @@ import {
   type MasteringGraphNodes,
 } from './utils/audioDsp';
 import { RotaryKnob } from './components/RotaryKnob';
-import { MixerFader } from './components/MixerFader';
-import { SignalMeter } from './components/SignalMeter';
+import { GainEnvelopePanel } from './components/GainEnvelopePanel';
 import { Timeline } from './components/Timeline';
 import { TransportDeck } from './components/TransportDeck';
 import { ExportRack } from './components/ExportRack';
+import { EnhanceVoiceCard } from './components/EnhanceVoiceCard';
 
-const MAX_UNDO = 25;
-const ACCEPTED_AUDIO_EXTENSIONS = /\.(mp3|wav|m4a|mp4|aac|ogg|opus|flac|webm|aiff?)$/i;
+const MAX_UNDO = 40;
+const ACCEPTED_AUDIO_EXTENSIONS = /\.(mp3|wav|m4a|mp4|aac|ogg|oga|opus|flac|webm|aiff?|3gp|3gpp|amr|caf|wma)$/i;
 
 function computePeakFromAnalyser(analyser: AnalyserNode, buf: Float32Array<ArrayBuffer>): number {
   analyser.getFloatTimeDomainData(buf);
@@ -93,7 +99,6 @@ export default function App() {
   const [playheadSec, setPlayheadSec] = useState(0);
   const [cutRange, setCutRange] = useState<CutRange | null>(null);
   const [reviewLoop, setReviewLoop] = useState<ReviewLoop | null>(null);
-  const [preferredLoopDur, setPreferredLoopDur] = useState<2 | 5 | 10>(5);
 
   // Console Mixer & Mastering DSP
   const [masterDb, setMasterDb] = useState(0);
@@ -124,22 +129,40 @@ export default function App() {
   );
 
   // Audio playback refs (single <audio> element routed through live Web Audio mastering graph)
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const mediaSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const preGainRef = useRef<GainNode | null>(null);
+  const lastPreGainRef = useRef<number>(-1);
+  const prePannerRef = useRef<StereoPannerNode | null>(null);
   const graphRef = useRef<MasteringGraphNodes | null>(null);
   const analyserLRef = useRef<AnalyserNode | null>(null);
   const analyserRRef = useRef<AnalyserNode | null>(null);
   const timeBufLRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const timeBufRRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const previewUrlRef = useRef<string | null>(null);
+  const directPreviewFileRef = useRef<File | null>(null);
   const pendingAudioSeekRef = useRef<number | null>(null);
   const mixBuildVersionRef = useRef(0);
   const autoPlayAfterReloadRef = useRef(false);
+  const isDirectPreviewRef = useRef(false);
 
-  // Refs synced for rAF loop & keyboard shortcut handler
+  // Refs synced for rAF loop, preview mixer & keyboard shortcut handler
+  const tracksRef = useRef<Track[]>(tracks);
+  tracksRef.current = tracks;
   const reviewLoopRef = useRef<ReviewLoop | null>(null);
   reviewLoopRef.current = reviewLoop;
+  const cutRangeRef = useRef<CutRange | null>(null);
+  cutRangeRef.current = cutRange;
+  const selectedTrackIdRef = useRef<string | null>(selectedTrackId);
+  selectedTrackIdRef.current = selectedTrackId;
+  const selectedClipIdRef = useRef<string | null>(selectedClipId);
+  selectedClipIdRef.current = selectedClipId;
+  const undoStackRef = useRef<UndoSnapshot[]>(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef<UndoSnapshot[]>(redoStack);
+  redoStackRef.current = redoStack;
   const isLoopingRef = useRef(false);
   isLoopingRef.current = isLooping;
   const durationRef = useRef(0);
@@ -160,7 +183,7 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, kind === 'error' ? 6000 : 3200);
+    }, kind === 'error' ? 10000 : 3200);
   }, []);
 
   // Ensure live Web Audio graph is initialized on user gesture
@@ -175,6 +198,12 @@ export default function App() {
 
       const source = ctx.createMediaElementSource(el);
       mediaSrcRef.current = source;
+
+      const preGain = ctx.createGain();
+      preGainRef.current = preGain;
+
+      const prePanner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+      prePannerRef.current = prePanner;
 
       const graph = buildMasteringGraph(ctx);
       graphRef.current = graph;
@@ -191,7 +220,13 @@ export default function App() {
       timeBufLRef.current = new Float32Array(new ArrayBuffer(analyserL.fftSize * 4));
       timeBufRRef.current = new Float32Array(new ArrayBuffer(analyserR.fftSize * 4));
 
-      source.connect(graph.input);
+      source.connect(preGain);
+      if (prePanner) {
+        preGain.connect(prePanner);
+        prePanner.connect(graph.input);
+      } else {
+        preGain.connect(graph.input);
+      }
       graph.output.connect(splitter);
       splitter.connect(analyserL, 0);
       splitter.connect(analyserR, 1);
@@ -233,51 +268,150 @@ export default function App() {
     if ('webkitPreservesPitch' in anyEl) anyEl.webkitPreservesPitch = mastering.preservePitch;
   }, [mastering.speed, mastering.preservePitch]);
 
-  // Rebuild mixed preview WAV whenever tracks (or per-track vol/pan/mute/solo) change
+  // Determine whether we can stream the single unedited uploaded File directly (zero WAV memory overhead)
+  const singleDirectFile = useMemo(() => {
+    if (tracks.length !== 1) return null;
+    const t = tracks[0];
+    if (t.clips.length !== 1) return null;
+    const c = t.clips[0];
+    if (!c.sourceFile || Math.abs(c.startSec) > 0.005) return null;
+    return c.sourceFile;
+  }, [tracks]);
+
+  // Apply single-track fader/pan/mute + current Gain Envelope value live via preGain & prePanner
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    const preGain = preGainRef.current;
+    const prePanner = prePannerRef.current;
+    if (!ctx || !preGain) return;
+    if (tracks.length === 1) {
+      const t = tracks[0];
+      const baseGain = t.muted || t.volumeDb <= -39.5 ? 0 : dbToGain(t.volumeDb);
+      const envGain = evaluateEnvelopeGain(t.gainEnvelope, playheadRef.current, t.envelopeEnabled);
+      const safeGain = baseGain * envGain;
+      lastPreGainRef.current = safeGain;
+      try {
+        preGain.gain.setTargetAtTime(safeGain, ctx.currentTime, 0.015);
+        if (prePanner) prePanner.pan.setTargetAtTime(clamp(t.pan, -1, 1), ctx.currentTime, 0.02);
+      } catch {
+        preGain.gain.value = safeGain;
+        if (prePanner) prePanner.pan.value = clamp(t.pan, -1, 1);
+      }
+    } else {
+      lastPreGainRef.current = 1;
+      try {
+        preGain.gain.setTargetAtTime(1, ctx.currentTime, 0.02);
+        if (prePanner) prePanner.pan.setTargetAtTime(0, ctx.currentTime, 0.02);
+      } catch {
+        preGain.gain.value = 1;
+        if (prePanner) prePanner.pan.value = 0;
+      }
+    }
+  }, [tracks]);
+
+  // Rebuild mixed preview WAV only when multi-track or clip edits change
+  // (Single-track volume/pan/mute/envelope are applied live via preGain/prePanner with zero latency!)
   const trackMixKey = useMemo(() => {
     if (tracks.length === 0) return '';
+    if (singleDirectFile) {
+      return `DIRECT:${tracks[0].clips[0].id}`;
+    }
+    if (tracks.length === 1) {
+      const t = tracks[0];
+      return `SINGLE:${t.id}:${t.clips.map((c) => `${c.id}@${c.startSec.toFixed(3)}`).join(',')}`;
+    }
     return tracks
       .map(
         (t) =>
-          `${t.id}:${t.volumeDb}:${t.pan}:${t.muted ? 1 : 0}:${t.solo ? 1 : 0}:${t.clips
-            .map((c) => `${c.id}@${c.startSec.toFixed(3)}`)
-            .join(',')}`,
+          `${t.id}:${t.volumeDb}:${t.pan}:${t.muted ? 1 : 0}:${t.solo ? 1 : 0}:${getEnvelopeSignature(
+            t.gainEnvelope,
+            t.envelopeEnabled,
+          )}:${t.clips.map((c) => `${c.id}@${c.startSec.toFixed(3)}`).join(',')}`,
       )
       .join('|');
-  }, [tracks]);
+  }, [tracks, singleDirectFile]);
 
   useEffect(() => {
     const el = audioElRef.current;
     if (!el) return;
 
-    if (tracks.length === 0 || !trackMixKey) {
+    const currentTracks = tracksRef.current;
+    if (currentTracks.length === 0 || !trackMixKey) {
       el.pause();
       el.removeAttribute('src');
       el.load();
       if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current);
+        const old = previewUrlRef.current;
         previewUrlRef.current = null;
+        URL.revokeObjectURL(old);
       }
+      directPreviewFileRef.current = null;
+      isDirectPreviewRef.current = false;
       setIsPlaying(false);
       setSignalL(0);
       setSignalR(0);
       return;
     }
 
+    // Fast zero-copy path for a single unedited file (prevents OOM crashes on long recordings)
+    if (trackMixKey.startsWith('DIRECT:')) {
+      const file = currentTracks[0]?.clips[0]?.sourceFile;
+      if (file) {
+        if (directPreviewFileRef.current === file && previewUrlRef.current) {
+          return;
+        }
+        const version = ++mixBuildVersionRef.current;
+        const oldUrl = previewUrlRef.current;
+        const url = URL.createObjectURL(file);
+        previewUrlRef.current = url;
+        directPreviewFileRef.current = file;
+        isDirectPreviewRef.current = true;
+        pendingAudioSeekRef.current = playheadRef.current;
+        el.src = url;
+        el.load();
+        if (oldUrl && oldUrl !== url) {
+          window.setTimeout(() => {
+            if (version === mixBuildVersionRef.current) {
+              URL.revokeObjectURL(oldUrl);
+            }
+          }, 1500);
+        }
+        return;
+      }
+    }
+
+    isDirectPreviewRef.current = false;
+    directPreviewFileRef.current = null;
     const version = ++mixBuildVersionRef.current;
     const wasPlaying = !el.paused;
     const preserveTime = pendingAudioSeekRef.current ?? playheadRef.current;
 
     const timer = window.setTimeout(async () => {
       try {
-        const mixed = await mixTracksToAudioBuffer(tracks, 44100);
+        const latestTracks = tracksRef.current;
+        if (latestTracks.length === 0 || version !== mixBuildVersionRef.current) return;
+        const totalDur = getTimelineDuration(latestTracks);
+        // Adaptive memory-safe preview sample rate (export always renders at crisp 44.1 kHz)
+        const previewRate = totalDur > 600 ? 22050 : totalDur > 240 ? 32000 : 44100;
+        const hasSolo = latestTracks.some((t) => t.solo);
+        const audible = latestTracks.filter((t) => !t.muted && (!hasSolo || t.solo));
+        const allMonoCentered =
+          audible.length > 0 &&
+          audible.every(
+            (t) =>
+              Math.abs(t.pan) < 0.01 && t.clips.every((c) => c.buffer.numberOfChannels === 1),
+          );
+
+        const mixed = await mixTracksToAudioBuffer(
+          latestTracks,
+          previewRate,
+          allMonoCentered ? 1 : 2,
+          latestTracks.length > 1,
+        );
         if (version !== mixBuildVersionRef.current) return;
         const wavBlob = audioBufferToWavBlob(mixed);
         const url = URL.createObjectURL(wavBlob);
-
-        if (previewUrlRef.current) {
-          URL.revokeObjectURL(previewUrlRef.current);
-        }
+        const oldUrl = previewUrlRef.current;
         previewUrlRef.current = url;
 
         const targetSeek = pendingAudioSeekRef.current ?? preserveTime;
@@ -286,9 +420,20 @@ export default function App() {
 
         el.src = url;
         el.load();
+
+        if (oldUrl && oldUrl !== url) {
+          window.setTimeout(() => {
+            URL.revokeObjectURL(oldUrl);
+          }, 1500);
+        }
       } catch (err) {
         if (version === mixBuildVersionRef.current) {
-          showToast(err instanceof Error ? err.message : 'Preview mix failed.', 'error');
+          showToast(
+            err instanceof Error
+              ? `Preview mix error: ${err.message}`
+              : 'Preview mix failed. Your track is still loaded — try exporting or trimming.',
+            'error',
+          );
         }
       }
     }, 90);
@@ -296,7 +441,7 @@ export default function App() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [trackMixKey, tracks, showToast]);
+  }, [trackMixKey, showToast]);
 
   // Apply pendingAudioSeekRef as soon as preview WAV metadata loads
   useEffect(() => {
@@ -338,17 +483,36 @@ export default function App() {
 
     const onPlay = () => setIsPlaying(true);
     const onPause = () => setIsPlaying(false);
+    const onError = () => {
+      // If direct compressed File playback failed in this browser, fall back gracefully to decoded WAV preview
+      if (isDirectPreviewRef.current && tracksRef.current.length > 0) {
+        isDirectPreviewRef.current = false;
+        directPreviewFileRef.current = null;
+        setTracks((prev) =>
+          prev.map((t) => ({
+            ...t,
+            clips: t.clips.map((c) => ({ ...c, sourceFile: undefined })),
+          })),
+        );
+        return;
+      }
+      if (tracksRef.current.length > 0 && el.getAttribute('src')) {
+        setIsPlaying(false);
+      }
+    };
 
     el.addEventListener('loadedmetadata', onLoadedMetadata);
     el.addEventListener('ended', onEnded);
     el.addEventListener('play', onPlay);
     el.addEventListener('pause', onPause);
+    el.addEventListener('error', onError);
 
     return () => {
       el.removeEventListener('loadedmetadata', onLoadedMetadata);
       el.removeEventListener('ended', onEnded);
       el.removeEventListener('play', onPlay);
       el.removeEventListener('pause', onPause);
+      el.removeEventListener('error', onError);
     };
   }, []);
 
@@ -397,6 +561,23 @@ export default function App() {
           el.volume = clamp(fadeG, 0, 1);
         } else if (el.volume !== 1) {
           el.volume = 1;
+        }
+
+        // Drive single-track live Gain Envelope automation + base volume only when gain actually changes
+        const currentTracks = tracksRef.current;
+        if (currentTracks.length === 1 && preGainRef.current && audioCtxRef.current) {
+          const t = currentTracks[0];
+          const baseG = t.muted || t.volumeDb <= -39.5 ? 0 : dbToGain(t.volumeDb);
+          const envG = evaluateEnvelopeGain(t.gainEnvelope, cur, t.envelopeEnabled);
+          const targetG = baseG * envG;
+          if (Math.abs(targetG - lastPreGainRef.current) > 0.002) {
+            lastPreGainRef.current = targetG;
+            try {
+              preGainRef.current.gain.setTargetAtTime(targetG, audioCtxRef.current.currentTime, 0.012);
+            } catch {
+              preGainRef.current.gain.value = targetG;
+            }
+          }
         }
 
         if (Math.abs(cur - lastPlayhead) >= 0.01) {
@@ -456,88 +637,96 @@ export default function App() {
     };
   }, []);
 
-  // Undo snapshot helper
-  const pushUndoSnapshot = useCallback(() => {
-    const snap: UndoSnapshot = {
-      tracks,
-      selectedTrackId,
-      selectedClipId,
-      playheadSec,
+  // Snapshot current state (tracks + playhead + GREEN Loop + RED Cut) for clean Undo/Redo
+  const captureSnapshot = useCallback((): UndoSnapshot => {
+    const cr = cutRangeRef.current;
+    const rl = reviewLoopRef.current;
+    return {
+      tracks: tracksRef.current,
+      selectedTrackId: selectedTrackIdRef.current,
+      selectedClipId: selectedClipIdRef.current,
+      playheadSec: playheadRef.current,
+      cutRange: cr ? { ...cr } : null,
+      reviewLoop: rl ? { ...rl } : null,
     };
+  }, []);
+
+  const pushUndoSnapshot = useCallback(() => {
+    const snap = captureSnapshot();
     setUndoStack((prev) => [...prev.slice(-(MAX_UNDO - 1)), snap]);
     setRedoStack([]);
-  }, [tracks, selectedTrackId, selectedClipId, playheadSec]);
+  }, [captureSnapshot]);
+
+  const applySnapshot = useCallback((snap: UndoSnapshot) => {
+    setTracks(snap.tracks);
+    setSelectedTrackId(snap.selectedTrackId);
+    setSelectedClipId(snap.selectedClipId);
+    setPlayheadSec(snap.playheadSec);
+    setCutRange(snap.cutRange ? { ...snap.cutRange } : null);
+    setReviewLoop(snap.reviewLoop ? { ...snap.reviewLoop } : null);
+    pendingAudioSeekRef.current = snap.playheadSec;
+    const el = audioElRef.current;
+    if (el && el.readyState >= 1) {
+      try {
+        el.currentTime = snap.playheadSec;
+      } catch {
+        // Applied on metadata load
+      }
+    }
+  }, []);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((r) => [
-        ...r.slice(-(MAX_UNDO - 1)),
-        { tracks, selectedTrackId, selectedClipId, playheadSec },
-      ]);
-      setTracks(last.tracks);
-      setSelectedTrackId(last.selectedTrackId);
-      setSelectedClipId(last.selectedClipId);
-      setPlayheadSec(last.playheadSec);
-      pendingAudioSeekRef.current = last.playheadSec;
-      setCutRange(null);
-      return prev.slice(0, -1);
-    });
-  }, [tracks, selectedTrackId, selectedClipId, playheadSec]);
+    const currentUndo = undoStackRef.current;
+    if (currentUndo.length === 0) return;
+    const last = currentUndo[currentUndo.length - 1];
+    const currentSnap = captureSnapshot();
+
+    setUndoStack(currentUndo.slice(0, -1));
+    setRedoStack((r) => [...r.slice(-(MAX_UNDO - 1)), currentSnap]);
+    applySnapshot(last);
+    showToast('Undo');
+  }, [captureSnapshot, applySnapshot, showToast]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[prev.length - 1];
-      setUndoStack((u) => [
-        ...u.slice(-(MAX_UNDO - 1)),
-        { tracks, selectedTrackId, selectedClipId, playheadSec },
-      ]);
-      setTracks(next.tracks);
-      setSelectedTrackId(next.selectedTrackId);
-      setSelectedClipId(next.selectedClipId);
-      setPlayheadSec(next.playheadSec);
-      pendingAudioSeekRef.current = next.playheadSec;
-      setCutRange(null);
-      return prev.slice(0, -1);
-    });
-  }, [tracks, selectedTrackId, selectedClipId, playheadSec]);
+    const currentRedo = redoStackRef.current;
+    if (currentRedo.length === 0) return;
+    const next = currentRedo[currentRedo.length - 1];
+    const currentSnap = captureSnapshot();
 
-  // Helper to lock the green review loop centered around a splice seam
-  const lockReviewLoopAt = useCallback(
-    (centerSec: number, durOverride?: 2 | 5 | 10, maxDur?: number, label?: string) => {
-      const totalDur = maxDur ?? durationRef.current;
-      if (totalDur <= 0.05) return null;
-      const winDur = durOverride ?? preferredLoopDur;
-      const half = winDur / 2;
-      let start = Math.max(0, centerSec - half);
-      let end = Math.min(totalDur, start + winDur);
-      if (end - start < winDur) {
-        start = Math.max(0, end - winDur);
+    setRedoStack(currentRedo.slice(0, -1));
+    setUndoStack((u) => [...u.slice(-(MAX_UNDO - 1)), currentSnap]);
+    applySnapshot(next);
+    showToast('Redo');
+  }, [captureSnapshot, applySnapshot, showToast]);
+
+  // Custom GREEN Loop range handlers (user sets start & end freely — no forced timers)
+  const handleLoopIn = useCallback(() => {
+    const dur = durationRef.current;
+    if (dur <= 0.05) return;
+    pushUndoSnapshot();
+    const t = clamp(playheadRef.current, 0, Math.max(0, dur - 0.05));
+    setReviewLoop((prev) => {
+      if (!prev) {
+        return { startSec: t, endSec: Math.min(dur, t + Math.min(3.0, Math.max(0.5, dur - t))) };
       }
-      const loop: ReviewLoop = {
-        startSec: Number(start.toFixed(3)),
-        endSec: Number(end.toFixed(3)),
-        centerSec: Number(clamp(centerSec, 0, totalDur).toFixed(3)),
-        durationSec: winDur,
-        label,
-      };
-      setReviewLoop(loop);
-      pendingAudioSeekRef.current = loop.startSec;
-      setPlayheadSec(loop.startSec);
-      const el = audioElRef.current;
-      if (el && el.readyState >= 1) {
-        try {
-          el.currentTime = loop.startSec;
-        } catch {
-          // Will apply via pendingAudioSeekRef on metadata load
-        }
+      const nextEnd = Math.max(prev.endSec, Math.min(dur, t + 0.05));
+      return { startSec: Math.min(t, nextEnd - 0.05), endSec: nextEnd };
+    });
+  }, [pushUndoSnapshot]);
+
+  const handleLoopOut = useCallback(() => {
+    const dur = durationRef.current;
+    if (dur <= 0.05) return;
+    pushUndoSnapshot();
+    const t = clamp(playheadRef.current, 0.05, dur);
+    setReviewLoop((prev) => {
+      if (!prev) {
+        return { startSec: Math.max(0, t - Math.min(3.0, t)), endSec: t };
       }
-      return loop;
-    },
-    [preferredLoopDur],
-  );
+      const nextStart = Math.min(prev.startSec, Math.max(0, t - 0.05));
+      return { startSec: nextStart, endSec: Math.max(t, nextStart + 0.05) };
+    });
+  }, [pushUndoSnapshot]);
 
   // Import uploaded audio files
   const importAudioFiles = useCallback(
@@ -547,20 +736,26 @@ export default function App() {
       const newTracks: Track[] = [];
       const errors: string[] = [];
 
+      const baseTrackCount = tracksRef.current.length;
+
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
+        const mime = (file.type || '').toLowerCase();
+        const isGenericMime = !mime || mime === 'application/octet-stream';
         const isAudio =
-          file.type.startsWith('audio/') ||
-          file.type === 'video/mp4' ||
-          file.type === 'video/webm' ||
-          ACCEPTED_AUDIO_EXTENSIONS.test(file.name);
-        if (!isAudio && file.type) {
+          mime.startsWith('audio/') ||
+          mime === 'video/mp4' ||
+          mime === 'video/webm' ||
+          mime === 'video/3gpp' ||
+          ACCEPTED_AUDIO_EXTENSIONS.test(file.name) ||
+          isGenericMime;
+        if (!isAudio) {
           errors.push(`"${file.name}" does not look like a supported audio file.`);
           continue;
         }
         try {
           const decoded = await decodeAudioFileSafely(file);
-          const colorIdx = (tracks.length + newTracks.length) % TRACK_COLOR_ORDER.length;
+          const colorIdx = (baseTrackCount + newTracks.length) % TRACK_COLOR_ORDER.length;
           const trackId = createId('trk');
           const clipId = createId('clip');
           const niceName = cleanTrackName(file.name);
@@ -572,6 +767,8 @@ export default function App() {
             pan: 0,
             muted: false,
             solo: false,
+            gainEnvelope: [],
+            envelopeEnabled: true,
             clips: [
               {
                 id: clipId,
@@ -580,6 +777,7 @@ export default function App() {
                 startSec: 0,
                 durationSec: decoded.duration,
                 spliceCount: 0,
+                sourceFile: file,
               },
             ],
           });
@@ -589,19 +787,21 @@ export default function App() {
       }
 
       if (newTracks.length > 0) {
-        pushUndoSnapshot();
+        if (tracksRef.current.length > 0) {
+          pushUndoSnapshot();
+        }
         setTracks((prev) => [...prev, ...newTracks]);
         const first = newTracks[0];
         setSelectedTrackId(first.id);
         setSelectedClipId(first.clips[0]?.id ?? null);
-        if (tracks.length === 0) {
+        if (baseTrackCount === 0) {
           setProjectName(first.name);
         }
         setMobileTab('timeline');
         showToast(
           newTracks.length === 1
-            ? `Added "${newTracks[0].name}"`
-            : `Added ${newTracks.length} audio tracks`,
+            ? `Loaded "${newTracks[0].name}"`
+            : `Loaded ${newTracks.length} audio tracks`,
         );
       }
 
@@ -609,17 +809,22 @@ export default function App() {
         showToast(errors[0], 'error');
       }
 
+      // Safely reset file input value AFTER files have been read & decoded
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
       setIsDecoding(false);
     },
-    [tracks.length, pushUndoSnapshot, showToast],
+    [pushUndoSnapshot, showToast],
   );
 
-  // Safe file input handler: snapshot files BEFORE clearing value
+  // Safe file input handler: snapshot files first; value is cleared safely after reading completes
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.currentTarget.files ?? []);
-    e.currentTarget.value = '';
     if (files.length > 0) {
       void importAudioFiles(files);
+    } else if (e.currentTarget) {
+      e.currentTarget.value = '';
     }
   };
 
@@ -700,6 +905,8 @@ export default function App() {
 
   // Surgical editing actions
   const handleMarkIn = useCallback(() => {
+    if (durationRef.current <= 0.05) return;
+    pushUndoSnapshot();
     const t = playheadRef.current;
     setCutRange((prev) => {
       if (!prev) {
@@ -708,9 +915,11 @@ export default function App() {
       const nextEnd = Math.max(prev.endSec, t + 0.03);
       return { startSec: Math.min(t, prev.endSec - 0.03), endSec: Math.min(durationRef.current, nextEnd) };
     });
-  }, []);
+  }, [pushUndoSnapshot]);
 
   const handleMarkOut = useCallback(() => {
+    if (durationRef.current <= 0.05) return;
+    pushUndoSnapshot();
     const t = playheadRef.current;
     setCutRange((prev) => {
       if (!prev) {
@@ -719,16 +928,17 @@ export default function App() {
       const nextStart = Math.min(prev.startSec, t - 0.03);
       return { startSec: Math.max(0, nextStart), endSec: Math.max(t, prev.startSec + 0.03) };
     });
-  }, []);
+  }, [pushUndoSnapshot]);
 
   const handleChopAndJoin = useCallback(() => {
     if (!cutRange) return;
-    const cutLen = cutRange.endSec - cutRange.startSec;
+    const cutStart = cutRange.startSec;
+    const cutEnd = cutRange.endSec;
+    const cutLen = cutEnd - cutStart;
     if (cutLen < 0.02) return;
 
     pushUndoSnapshot();
-    // Edit ALL tracks in sync for aligned multi-mic podcasts
-    const result = chopAndJoinTracks(tracks, cutRange.startSec, cutRange.endSec, null);
+    const result = chopAndJoinTracks(tracks, cutStart, cutEnd, null);
     if (!result.didChop) {
       showToast('Nothing to chop in that range.', 'info');
       return;
@@ -743,13 +953,35 @@ export default function App() {
       setPlayheadSec(0);
       setSelectedClipId(null);
     } else {
-      // Automatically lock green review loop centered right on splice seam
-      const loop = lockReviewLoopAt(result.seamSec, preferredLoopDur, newDur, 'Splice review');
-      showToast(
-        `Chopped ${cutLen.toFixed(2)}s & joined cleanly${loop ? ` · Locked ${loop.durationSec}s review loop` : ''}`,
-      );
+      // Adjust user's existing custom GREEN Loop cleanly if it overlaps or lies after the cut
+      setReviewLoop((prev) => {
+        if (!prev) return null;
+        let nextStart = prev.startSec;
+        let nextEnd = prev.endSec;
+        if (cutEnd <= prev.startSec) {
+          nextStart -= cutLen;
+          nextEnd -= cutLen;
+        } else if (cutStart < prev.endSec) {
+          const overlapStart = Math.max(prev.startSec, cutStart);
+          const overlapEnd = Math.min(prev.endSec, cutEnd);
+          const overlap = Math.max(0, overlapEnd - overlapStart);
+          if (cutStart < prev.startSec) {
+            nextStart = cutStart;
+          }
+          nextEnd -= overlap;
+        }
+        nextStart = clamp(nextStart, 0, Math.max(0, newDur - 0.05));
+        nextEnd = clamp(nextEnd, nextStart + 0.05, newDur);
+        if (nextEnd - nextStart < 0.05) return null;
+        return { startSec: nextStart, endSec: nextEnd };
+      });
+
+      const targetSec = clamp(result.seamSec, 0, newDur);
+      pendingAudioSeekRef.current = targetSec;
+      setPlayheadSec(targetSec);
+      showToast(`Chopped ${cutLen.toFixed(2)}s & joined cleanly`);
     }
-  }, [cutRange, tracks, pushUndoSnapshot, lockReviewLoopAt, preferredLoopDur, showToast]);
+  }, [cutRange, tracks, pushUndoSnapshot, showToast]);
 
   const handleSplit = useCallback(() => {
     if (!selectedTrack) return;
@@ -761,12 +993,10 @@ export default function App() {
 
     pushUndoSnapshot();
     const nextTracks = tracks.map((t) => (t.id === selectedTrack.id ? updatedTrack : t));
-    const newDur = getTimelineDuration(nextTracks);
     setTracks(nextTracks);
     if (rightClipId) setSelectedClipId(rightClipId);
-    lockReviewLoopAt(playheadRef.current, preferredLoopDur, newDur, 'Split review');
-    showToast(`Split at ${playheadRef.current.toFixed(2)}s · Review loop locked`);
-  }, [selectedTrack, tracks, pushUndoSnapshot, lockReviewLoopAt, preferredLoopDur, showToast]);
+    showToast(`Split at ${playheadRef.current.toFixed(2)}s`);
+  }, [selectedTrack, tracks, pushUndoSnapshot, showToast]);
 
   const handleDeleteClipAndJoin = useCallback(() => {
     if (!selectedTrackId || !selectedClipId) return;
@@ -781,10 +1011,12 @@ export default function App() {
       setReviewLoop(null);
       setPlayheadSec(0);
     } else {
-      lockReviewLoopAt(res.seamSec, preferredLoopDur, newDur, 'Delete review');
-      showToast('Clip removed & joined cleanly · Review loop locked');
+      const targetSec = clamp(res.seamSec, 0, newDur);
+      pendingAudioSeekRef.current = targetSec;
+      setPlayheadSec(targetSec);
+      showToast('Clip deleted & joined cleanly');
     }
-  }, [selectedTrackId, selectedClipId, tracks, pushUndoSnapshot, lockReviewLoopAt, preferredLoopDur, showToast]);
+  }, [selectedTrackId, selectedClipId, tracks, pushUndoSnapshot, showToast]);
 
   const handleJoinAll = useCallback(() => {
     if (!selectedTrack) return;
@@ -796,30 +1028,6 @@ export default function App() {
     showToast(`Merged all clips on "${selectedTrack.name}"`);
   }, [selectedTrack, pushUndoSnapshot, showToast]);
 
-  const handleRemoveSilence = useCallback(() => {
-    if (tracks.length === 0) return;
-    const targets = selectedTrack ? [selectedTrack] : tracks;
-    let totalSaved = 0;
-    let totalCuts = 0;
-    const nextTracks = tracks.map((t) => {
-      if (!targets.some((tar) => tar.id === t.id)) return t;
-      const res = removeSilencesFromTrack(t, 0.65, -40, 0.16);
-      totalSaved += res.removedSec;
-      totalCuts += res.cutsCount;
-      return res.updatedTrack;
-    });
-
-    if (totalCuts === 0) {
-      showToast('No long silences (>0.65s below -40 dB) found.', 'info');
-      return;
-    }
-
-    pushUndoSnapshot();
-    setTracks(nextTracks);
-    setCutRange(null);
-    showToast(`Removed ${totalCuts} silence${totalCuts === 1 ? '' : 's'} (${totalSaved.toFixed(2)}s saved)`);
-  }, [tracks, selectedTrack, pushUndoSnapshot, showToast]);
-
   const handleAutoLevel = useCallback(() => {
     if (tracks.length === 0) return;
     pushUndoSnapshot();
@@ -827,31 +1035,79 @@ export default function App() {
     showToast('Auto-leveled tracks to −1.0 dB peak');
   }, [tracks.length, pushUndoSnapshot, showToast]);
 
-  // Review loop controls
-  const handleToggleReviewLoop = useCallback(() => {
-    if (reviewLoop) {
-      setReviewLoop(null);
-    } else if (durationRef.current > 0.05) {
-      lockReviewLoopAt(playheadRef.current, preferredLoopDur);
-    }
-  }, [reviewLoop, lockReviewLoopAt, preferredLoopDur]);
+  // Voice Automation / Gain Envelope handlers
+  const handleChangeTrackEnvelope = useCallback((trackId: string, gainEnvelope: GainPoint[]) => {
+    setTracks((prev) =>
+      prev.map((t) => (t.id === trackId ? { ...t, gainEnvelope, envelopeEnabled: true } : t)),
+    );
+  }, []);
 
-  const handleSetReviewLoopDuration = useCallback(
-    (dur: 2 | 5 | 10) => {
-      setPreferredLoopDur(dur);
-      if (durationRef.current > 0.05) {
-        const center = reviewLoop ? reviewLoop.centerSec : playheadRef.current;
-        lockReviewLoopAt(center, dur);
+  const handleToggleTrackEnvelopeEnabled = useCallback((trackId: string) => {
+    setTracks((prev) =>
+      prev.map((t) => (t.id === trackId ? { ...t, envelopeEnabled: !t.envelopeEnabled } : t)),
+    );
+  }, []);
+
+  const handleChangeTrackVolumeDb = useCallback((trackId: string, volumeDb: number) => {
+    setTracks((prev) => prev.map((t) => (t.id === trackId ? { ...t, volumeDb } : t)));
+  }, []);
+
+  const handleAutoLevelEnvelope = useCallback(
+    (trackId: string) => {
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (!target) return;
+      const pts = generateVoiceAutomation(target, 'level');
+      if (pts.length === 0) {
+        showToast('Not enough speech detected to auto-level.', 'info');
+        return;
       }
+      pushUndoSnapshot();
+      setTracks((prev) =>
+        prev.map((t) => (t.id === trackId ? { ...t, gainEnvelope: pts, envelopeEnabled: true } : t)),
+      );
+      showToast(`Generated ${pts.length} Auto Level points`);
     },
-    [reviewLoop, lockReviewLoopAt],
+    [pushUndoSnapshot, showToast],
   );
 
-  const handleSaveCutUnlock = useCallback(() => {
-    if (!reviewLoop) return;
-    setReviewLoop(null);
-    showToast('Cut saved · Review loop unlocked');
-  }, [reviewLoop, showToast]);
+  const handleDuckBreathsEnvelope = useCallback(
+    (trackId: string) => {
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (!target) return;
+      const pts = generateVoiceAutomation(target, 'duck');
+      if (pts.length === 0) {
+        showToast('No quiet pauses detected to duck.', 'info');
+        return;
+      }
+      pushUndoSnapshot();
+      setTracks((prev) =>
+        prev.map((t) => (t.id === trackId ? { ...t, gainEnvelope: pts, envelopeEnabled: true } : t)),
+      );
+      showToast(`Generated ${pts.length} Breath Duck points (−18 dB)`);
+    },
+    [pushUndoSnapshot, showToast],
+  );
+
+  const handleDipRangeEnvelope = useCallback(
+    (trackId: string, startSec: number, endSec: number) => {
+      const target = tracksRef.current.find((t) => t.id === trackId);
+      if (!target) return;
+      pushUndoSnapshot();
+      const next = insertDipRangeEnvelope(
+        target.gainEnvelope,
+        startSec,
+        endSec,
+        durationRef.current,
+        -14,
+        0.08,
+      );
+      setTracks((prev) =>
+        prev.map((t) => (t.id === trackId ? { ...t, gainEnvelope: next, envelopeEnabled: true } : t)),
+      );
+      showToast('Dipped selected range by −14 dB');
+    },
+    [pushUndoSnapshot, showToast],
+  );
 
   // Track controls
   const handleRemoveTrack = useCallback(
@@ -887,6 +1143,8 @@ export default function App() {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
     }
+    directPreviewFileRef.current = null;
+    isDirectPreviewRef.current = false;
     setTracks([]);
     setUndoStack([]);
     setRedoStack([]);
@@ -1031,96 +1289,58 @@ export default function App() {
   }, [hasTracks]);
 
   // Shared Console Sub-Panels
-  const mixerPanel = (compact: boolean) => (
-    <div className="hardware-chassis rounded-xl p-2.5 flex flex-col gap-2.5 min-w-0">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-        <span className="text-[10px] font-bold tracking-[0.14em] text-zinc-400">
-          CONSOLE MIXER
-        </span>
-
-        {/* Quick trims -3 / 0 / +3 / +6 dB + Auto-Level -1 dB */}
-        <div className="flex items-center gap-1 flex-wrap">
-          {([-3, 0, 3, 6] as const).map((trim) => (
-            <button
-              key={trim}
-              type="button"
-              disabled={!selectedTrack}
-              onClick={() => {
-                if (!selectedTrack) return;
-                pushUndoSnapshot();
-                setTracks((prev) =>
-                  prev.map((t) => (t.id === selectedTrack.id ? { ...t, volumeDb: trim } : t)),
-                );
-              }}
-              className="silicon-btn h-6 px-2 rounded text-[10px] font-mono-tabular font-semibold text-zinc-300 hover:text-white cursor-pointer disabled:opacity-35"
-            >
-              {trim > 0 ? `+${trim}` : trim} dB
-            </button>
-          ))}
-          <button
-            type="button"
-            disabled={tracks.length === 0}
-            onClick={handleAutoLevel}
-            className="h-6 px-2 rounded bg-emerald-500/20 border border-emerald-400/45 text-emerald-200 text-[10px] font-semibold hover:bg-emerald-500/30 cursor-pointer disabled:opacity-35"
-          >
-            Auto-Level −1 dB
-          </button>
-        </div>
-      </div>
-
-      <div className="flex items-stretch gap-2 overflow-x-auto studio-scroll pb-1">
-        {tracks.length === 0 ? (
-          <div className="flex-1 min-w-[160px] rounded-xl border border-dashed border-white/10 flex items-center justify-center p-4 text-xs text-zinc-500">
-            Channel faders appear when tracks are loaded
-          </div>
-        ) : (
-          tracks.map((track) => (
-            <MixerFader
-              key={track.id}
-              label={track.name}
-              volumeDb={track.volumeDb}
-              onChangeDb={(db) =>
-                setTracks((prev) => prev.map((t) => (t.id === track.id ? { ...t, volumeDb: db } : t)))
-              }
-              muted={track.muted}
-              onToggleMute={() =>
-                setTracks((prev) => prev.map((t) => (t.id === track.id ? { ...t, muted: !t.muted } : t)))
-              }
-              solo={track.solo}
-              onToggleSolo={() =>
-                setTracks((prev) => prev.map((t) => (t.id === track.id ? { ...t, solo: !t.solo } : t)))
-              }
-              accentColor={TRACK_PALETTES[track.color].accentHex}
-              selected={track.id === selectedTrack?.id}
-              onSelect={() => setSelectedTrackId(track.id)}
-              compact={compact}
-            />
-          ))
-        )}
-
-        <div className="w-px bg-white/[0.08] shrink-0 mx-0.5" />
-
-        {/* MASTER fader (crimson cap) */}
-        <MixerFader
-          label="MASTER"
-          volumeDb={masterDb}
-          onChangeDb={setMasterDb}
-          muted={masterMuted}
-          onToggleMute={() => setMasterMuted((m) => !m)}
-          isMaster
-          compact={compact}
-        />
-
-        {/* Dual-channel 16-row SIGNAL LED ladder */}
-        <SignalMeter levelL={signalL} levelR={signalR} compact={compact} />
-      </div>
-    </div>
+  const envelopePanel = (compact: boolean) => (
+    <GainEnvelopePanel
+      tracks={tracks}
+      selectedTrack={selectedTrack}
+      durationSec={durationSec}
+      playheadSec={playheadSec}
+      cutRange={cutRange}
+      reviewLoop={reviewLoop}
+      masterDb={masterDb}
+      masterMuted={masterMuted}
+      signalL={signalL}
+      signalR={signalR}
+      canUndo={undoStack.length > 0}
+      canRedo={redoStack.length > 0}
+      compact={compact}
+      onSelectTrack={(id) => setSelectedTrackId(id)}
+      onSeek={handleSeek}
+      onChangeTrackEnvelope={handleChangeTrackEnvelope}
+      onToggleTrackEnvelopeEnabled={handleToggleTrackEnvelopeEnabled}
+      onChangeTrackVolumeDb={handleChangeTrackVolumeDb}
+      onChangeMasterDb={setMasterDb}
+      onToggleMasterMute={() => setMasterMuted((m) => !m)}
+      onAutoLevelEnvelope={handleAutoLevelEnvelope}
+      onDuckBreathsEnvelope={handleDuckBreathsEnvelope}
+      onDipRangeEnvelope={handleDipRangeEnvelope}
+      onAutoLevelTrackPeak={handleAutoLevel}
+      onBeginEditHistory={pushUndoSnapshot}
+      onUndo={handleUndo}
+      onRedo={handleRedo}
+    />
   );
 
   const dialAndFxPanel = (
-    <div className="flex flex-col gap-2.5">
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:flex xl:flex-col gap-2.5 items-stretch">
+      {/* Adobe Podcast-style one-control Voice & Volume Enhance */}
+      <div className="md:col-span-2 xl:col-span-1">
+        <EnhanceVoiceCard
+          enabled={mastering.enhanceEnabled}
+          strength={mastering.enhanceStrength}
+          fxEnabled={mastering.fxEnabled}
+          onToggleEnabled={() =>
+            updateMastering({
+              enhanceEnabled: !mastering.enhanceEnabled,
+              fxEnabled: !mastering.enhanceEnabled ? true : mastering.fxEnabled,
+            })
+          }
+          onChangeStrength={(enhanceStrength) => updateMastering({ enhanceStrength })}
+        />
+      </div>
+
       {/* Large Analog Speed Dialer */}
-      <div className="hardware-chassis rounded-xl p-3 flex flex-col items-center gap-2.5">
+      <div className="hardware-chassis rounded-xl p-3 flex flex-col items-center justify-between gap-2.5">
         <div className="w-full flex items-center justify-between">
           <span className="text-[10px] font-bold tracking-[0.14em] text-zinc-400">
             ANALOG SPEED DIALER
@@ -1212,7 +1432,7 @@ export default function App() {
           />
           <RotaryKnob
             label="CLARITY"
-            sublabel="3.1 / 10k"
+            sublabel="3k / De-Ess"
             value={mastering.clarity}
             min={0}
             max={100}
@@ -1226,7 +1446,7 @@ export default function App() {
           />
           <RotaryKnob
             label="COMP"
-            sublabel="Dynamics"
+            sublabel="Smooth Glue"
             value={mastering.comp}
             min={0}
             max={100}
@@ -1240,7 +1460,7 @@ export default function App() {
           />
           <RotaryKnob
             label="NOISE"
-            sublabel="HPF + Gate"
+            sublabel="HPF + De-Hiss"
             value={mastering.noise}
             min={0}
             max={100}
@@ -1340,14 +1560,15 @@ export default function App() {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="fixed inset-0 h-[100dvh] w-full bg-[#0b0b0e] pb-[env(safe-area-inset-bottom)] flex flex-col overflow-hidden text-zinc-100"
+      className="fixed inset-0 h-[100dvh] w-full bg-[#09090c] pb-[env(safe-area-inset-bottom)] flex flex-col overflow-hidden text-zinc-100"
     >
       {/* Hidden-accessible file input paired with native <label htmlFor> triggers (works reliably inside iframes & mobile) */}
       <input
+        ref={fileInputRef}
         id="studio-audio-file-input"
         type="file"
         multiple
-        accept="audio/*,.mp3,.wav,.m4a,.mp4,.aac,.ogg,.opus,.flac,.webm"
+        accept="audio/*,.mp3,.wav,.m4a,.mp4,.aac,.ogg,.oga,.opus,.flac,.webm,.3gp,.amr"
         onChange={handleFileInputChange}
         className="sr-only"
       />
@@ -1355,28 +1576,64 @@ export default function App() {
       {/* Single preview audio element routed through real-time Web Audio mastering DSP */}
       <audio ref={audioElRef} preload="auto" className="hidden" />
 
-      {/* Compact Top Header */}
-      <header className="shrink-0 h-13 px-3 sm:px-4 border-b border-white/[0.075] bg-[#101015] flex items-center justify-between gap-2 min-w-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center shrink-0 shadow-[0_0_12px_rgba(245,158,11,0.3)]">
-            <Waves className="w-4 h-4 text-zinc-950 stroke-[2.5]" />
+      {/* Responsive Broadcast Top Header */}
+      <header className="shrink-0 h-12 sm:h-13 px-2.5 sm:px-4 border-b border-white/[0.08] bg-[#0e0e13]/95 backdrop-blur-md flex items-center justify-between gap-1.5 sm:gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {/* Custom geometric CutDeck emblem */}
+          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-400 via-orange-500 to-rose-600 flex items-center justify-center shrink-0 shadow-[0_0_14px_rgba(245,158,11,0.28)]">
+            <svg viewBox="0 0 24 24" className="w-4 h-4 text-zinc-950" fill="none" aria-hidden="true">
+              <rect x="3" y="9" width="2.6" height="6" rx="1.3" fill="currentColor" />
+              <rect x="7.6" y="5" width="2.6" height="14" rx="1.3" fill="currentColor" />
+              <rect x="12.2" y="7.5" width="2.6" height="9" rx="1.3" fill="currentColor" />
+              <rect x="16.8" y="3.5" width="2.6" height="17" rx="1.3" fill="currentColor" />
+            </svg>
           </div>
-          <input
-            type="text"
-            value={projectName}
-            onChange={(e) => setProjectName(e.target.value)}
-            aria-label="Project title"
-            className="bg-transparent text-sm sm:text-base font-bold text-zinc-100 focus:outline-none focus:bg-white/[0.04] rounded px-1.5 py-0.5 truncate min-w-0 max-w-[160px] sm:max-w-[280px]"
-          />
+          <div className="flex items-center gap-2 min-w-0">
+            <input
+              type="text"
+              value={projectName}
+              onChange={(e) => setProjectName(e.target.value)}
+              aria-label="Project title"
+              className="bg-transparent text-xs sm:text-base font-bold tracking-tight text-zinc-100 focus:outline-none focus:bg-white/[0.05] rounded px-1 py-0.5 truncate min-w-0 max-w-[100px] sm:max-w-[240px] lg:max-w-[320px]"
+            />
+            {tracks.length > 0 && (
+              <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono-tabular text-zinc-400 border-l border-white/[0.1] pl-2.5 whitespace-nowrap">
+                <span>{tracks.length} {tracks.length === 1 ? 'trk' : 'trks'}</span>
+                <span className="text-zinc-600">·</span>
+                <span className="text-zinc-200">{formatTimeHundredths(durationSec)}</span>
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {/* Quick one-tap Adobe Podcast-style Enhance Voice toggle */}
+          <button
+            type="button"
+            onClick={() =>
+              updateMastering({
+                enhanceEnabled: !mastering.enhanceEnabled,
+                fxEnabled: !mastering.enhanceEnabled ? true : mastering.fxEnabled,
+              })
+            }
+            aria-pressed={mastering.fxEnabled && mastering.enhanceEnabled}
+            title="Enhance Voice (Studio mic clarity & auto volume boost)"
+            className={`h-8 px-2 sm:px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 border cursor-pointer transition-colors whitespace-nowrap ${
+              mastering.fxEnabled && mastering.enhanceEnabled
+                ? 'bg-sky-500/25 border-sky-400/75 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.3)]'
+                : 'silicon-btn text-zinc-300 hover:text-sky-200'
+            }`}
+          >
+            <Mic2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Enhance</span>
+          </button>
+
           <label
             htmlFor="studio-audio-file-input"
-            className="silicon-btn h-8 px-2.5 sm:px-3 rounded-lg text-xs font-semibold text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="silicon-btn h-8 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-semibold text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
           >
             {tracks.length > 0 ? <Plus className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
-            <span>{isDecoding ? 'Loading…' : tracks.length > 0 ? '+ Track' : 'Upload'}</span>
+            <span>{isDecoding ? 'Loading…' : tracks.length > 0 ? 'Track' : 'Upload'}</span>
           </label>
 
           <button
@@ -1389,7 +1646,7 @@ export default function App() {
                 void handleExportMp3();
               }
             }}
-            className="h-8 px-2.5 sm:px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
+            className="h-8 px-2 sm:px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] sm:text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap transition-colors shadow-[0_0_14px_rgba(245,158,11,0.18)]"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export</span>
@@ -1398,11 +1655,11 @@ export default function App() {
       </header>
 
       {/* Main Console Workspace */}
-      <main className="flex-1 min-h-0 flex flex-col xl:flex-row gap-2.5 p-2.5 sm:p-3 overflow-hidden">
-        {/* Desktop Side-by-Side LEFT Column (Timeline + Mixer + Transport) */}
+      <main className="flex-1 min-h-0 flex flex-col xl:flex-row gap-1.5 sm:gap-2.5 p-1.5 sm:p-3 overflow-hidden">
+        {/* Desktop Side-by-Side LEFT Column (Timeline + Gain Envelope + Transport) */}
         <div
-          className={`flex-1 min-w-0 min-h-0 flex-col gap-2.5 ${
-            mobileTab === 'timeline' || mobileTab === 'mixer' ? 'flex' : 'hidden xl:flex'
+          className={`flex-1 min-w-0 min-h-0 flex-col gap-1.5 sm:gap-2.5 ${
+            mobileTab === 'timeline' || mobileTab === 'envelope' ? 'flex' : 'hidden xl:flex'
           }`}
         >
           {/* Timeline shows always on desktop, and on 'timeline' tab on mobile */}
@@ -1415,11 +1672,14 @@ export default function App() {
               tracks={tracks}
               durationSec={durationSec}
               playheadSec={playheadSec}
+              isPlaying={isPlaying}
               selectedTrackId={selectedTrack?.id ?? null}
               selectedClipId={selectedClipId}
               cutRange={cutRange}
               reviewLoop={reviewLoop}
               isDecoding={isDecoding}
+              fadeInSec={mastering.fadeInSec}
+              fadeOutSec={mastering.fadeOutSec}
               onSeek={handleSeek}
               onSelectTrack={(id) => setSelectedTrackId(id)}
               onSelectClip={(trackId, clipId) => {
@@ -1436,28 +1696,36 @@ export default function App() {
                   prev.map((t) => (t.id === trackId ? { ...t, solo: !t.solo } : t)),
                 )
               }
+              onRenameTrack={(trackId, name) =>
+                setTracks((prev) =>
+                  prev.map((t) => (t.id === trackId ? { ...t, name } : t)),
+                )
+              }
               onRemoveTrack={handleRemoveTrack}
               onChangeCutRange={setCutRange}
+              onChangeReviewLoop={setReviewLoop}
+              onLoopIn={handleLoopIn}
+              onLoopOut={handleLoopOut}
               onMarkIn={handleMarkIn}
               onMarkOut={handleMarkOut}
               onChopAndJoin={handleChopAndJoin}
               onSplit={handleSplit}
               onDeleteClipAndJoin={handleDeleteClipAndJoin}
               onJoinAll={handleJoinAll}
-              onRemoveSilence={handleRemoveSilence}
-              onToggleReviewLoop={handleToggleReviewLoop}
-              onSetReviewLoopDuration={handleSetReviewLoopDuration}
-              onSaveCutUnlock={handleSaveCutUnlock}
-              onAutoLevel={handleAutoLevel}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onBeginEditHistory={pushUndoSnapshot}
             />
           </div>
 
-          {/* Mixer Panel: compact strip on desktop, full scrollable view on mobile 'mixer' tab */}
-          <div className={mobileTab === 'mixer' ? 'flex-1 overflow-y-auto studio-scroll' : 'hidden xl:block shrink-0'}>
-            {mixerPanel(mobileTab !== 'mixer')}
+          {/* Voice Automation / Gain Envelope Panel: compact lane on desktop, full-height interactive view on mobile 'envelope' tab */}
+          <div className={mobileTab === 'envelope' ? 'flex-1 min-h-0 flex flex-col' : 'hidden xl:block shrink-0'}>
+            {envelopePanel(mobileTab !== 'envelope')}
           </div>
 
-          {/* Silicon Transport Deck (visible on timeline & mixer tabs on mobile, always on desktop) */}
+          {/* Silicon Transport Deck (visible on timeline & envelope tabs on mobile, always on desktop) */}
           <div className="shrink-0">
             <TransportDeck
               isPlaying={isPlaying}
@@ -1491,7 +1759,7 @@ export default function App() {
             {dialAndFxPanel}
           </div>
 
-          <div className={mobileTab === 'export' ? 'block' : 'hidden xl:block'}>
+          <div className={mobileTab === 'export' ? 'block md:max-w-xl md:w-full md:mx-auto xl:max-w-none xl:mx-0' : 'hidden xl:block'}>
             <ExportRack
               projectName={projectName}
               onChangeProjectName={setProjectName}
@@ -1500,6 +1768,7 @@ export default function App() {
               durationSec={durationSec}
               speed={mastering.speed}
               trackCount={tracks.length}
+              fxEnabled={mastering.fxEnabled}
               isExporting={isExporting}
               exportProgress={exportProgress}
               exportStage={exportStage}
@@ -1513,12 +1782,12 @@ export default function App() {
       {/* Mobile / Tablet Bottom 4-Tab Studio Switcher (< xl) */}
       <nav
         aria-label="Studio sections"
-        className="xl:hidden shrink-0 h-14 px-2 border-t border-white/[0.08] bg-[#101015] grid grid-cols-4 items-center gap-1"
+        className="xl:hidden shrink-0 h-[56px] px-2 border-t border-white/[0.08] bg-[#0e0e13]/95 backdrop-blur-md grid grid-cols-4 items-center gap-1"
       >
         {(
           [
             { key: 'timeline', label: 'Timeline', Icon: Waves },
-            { key: 'mixer', label: 'Mixer', Icon: Sliders },
+            { key: 'envelope', label: 'Envelope', Icon: Activity },
             { key: 'dial', label: 'Dial & FX', Icon: Gauge },
             { key: 'export', label: 'Export', Icon: Sparkles },
           ] as const
@@ -1529,12 +1798,15 @@ export default function App() {
               key={key}
               type="button"
               onClick={() => setMobileTab(key)}
-              className={`h-11 rounded-lg flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+              className={`relative min-h-[48px] rounded-lg flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                 active
-                  ? 'bg-white/[0.07] text-amber-300'
+                  ? 'bg-white/[0.06] text-amber-300'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
+              {active && (
+                <span className="absolute top-0 inset-x-4 h-[2px] rounded-full bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.75)]" />
+              )}
               <Icon className="w-4 h-4" />
               <span className="text-[10px] font-semibold tracking-wide whitespace-nowrap">
                 {label}
@@ -1566,7 +1838,9 @@ export default function App() {
           }`}
         >
           {toast.kind === 'error' && <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />}
-          <span className="truncate">{toast.text}</span>
+          <span className={toast.kind === 'error' ? 'whitespace-normal break-words max-w-[75vw]' : 'truncate'}>
+            {toast.text}
+          </span>
           <button
             type="button"
             onClick={() => setToast(null)}
@@ -1577,6 +1851,7 @@ export default function App() {
           </button>
         </div>
       )}
+
     </div>
   );
 }

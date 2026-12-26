@@ -1,5 +1,12 @@
 import type { AudioClip, Track } from '../types/studio';
-import { clamp, createId, createStandaloneAudioBuffer, dbToGain, gainToDb } from './audioUtils';
+import {
+  clamp,
+  createId,
+  createStandaloneAudioBuffer,
+  dbToGain,
+  gainToDb,
+  rippleEnvelopeForCut,
+} from './audioUtils';
 
 const DEFAULT_CROSSFADE_SEC = 0.009; // 9 ms cosine crossfade eliminates clicks/pops
 const MIN_SPLIT_EDGE_SEC = 0.03;
@@ -166,6 +173,7 @@ export function splitTrackAtTime(
         buffer: leftBuf,
         startSec: clip.startSec,
         durationSec: leftBuf.duration,
+        sourceFile: undefined,
       };
       const rightId = createId('clip');
       const rightClip: AudioClip = {
@@ -174,6 +182,7 @@ export function splitTrackAtTime(
         buffer: rightBuf,
         startSec: clip.startSec + leftBuf.duration, // Zero dead gap
         durationSec: rightBuf.duration,
+        sourceFile: undefined,
       };
       newClips.push(leftClip, rightClip);
       rightClipId = rightId;
@@ -250,6 +259,7 @@ export function chopAndJoinTracks(
             startSec: cs,
             durationSec: spliced.duration,
             spliceCount: (clip.spliceCount ?? 0) + 1,
+            sourceFile: undefined,
           });
         }
         trackModified = true;
@@ -263,6 +273,7 @@ export function chopAndJoinTracks(
             buffer: trimmed,
             startSec: cs,
             durationSec: trimmed.duration,
+            sourceFile: undefined,
           });
         }
         trackModified = true;
@@ -280,6 +291,7 @@ export function chopAndJoinTracks(
               buffer: joined,
               durationSec: joined.duration,
               spliceCount: (prev.spliceCount ?? 0) + 1,
+              sourceFile: undefined,
             };
           } else {
             nextClips.push({
@@ -289,6 +301,7 @@ export function chopAndJoinTracks(
               startSec: s,
               durationSec: trimmed.duration,
               spliceCount: (clip.spliceCount ?? 0) + 1,
+              sourceFile: undefined,
             });
           }
         }
@@ -310,7 +323,12 @@ export function chopAndJoinTracks(
         }
       }
       affectedCount++;
-      return { ...track, clips: compacted };
+      const newTrackDur = Math.max(0, ...compacted.map((c) => c.startSec + c.durationSec));
+      return {
+        ...track,
+        clips: compacted,
+        gainEnvelope: rippleEnvelopeForCut(track.gainEnvelope, s, e, newTrackDur),
+      };
     }
     return track;
   });
@@ -369,7 +387,17 @@ export function deleteClipAndJoin(
         remaining.push(c);
       }
     }
-    return { ...track, clips: remaining };
+    const newTrackDur = Math.max(0, ...remaining.map((c) => c.startSec + c.durationSec));
+    return {
+      ...track,
+      clips: remaining,
+      gainEnvelope: rippleEnvelopeForCut(
+        track.gainEnvelope,
+        target.startSec,
+        target.startSec + removedDur,
+        newTrackDur,
+      ),
+    };
   });
 
   return { tracks: updated, seamSec, didDelete };
@@ -513,6 +541,7 @@ export function removeSilencesFromTrack(
           startSec: Math.max(0, clip.startSec - cursorOffset),
           durationSec: joined.duration,
           spliceCount: (clip.spliceCount ?? 0) + Math.max(0, segments.length - 1),
+          sourceFile: undefined,
         });
         cursorOffset += clipSaved;
       }

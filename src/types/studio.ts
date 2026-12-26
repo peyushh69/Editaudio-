@@ -11,6 +11,16 @@ export interface AudioClip {
   durationSec: number;
   /** Number of splice seams merged into this clip */
   spliceCount?: number;
+  /** Original uploaded File (present while unedited for zero-copy low-RAM playback) */
+  sourceFile?: File;
+}
+
+export interface GainPoint {
+  id: string;
+  /** Global timeline position in seconds */
+  timeSec: number;
+  /** Automation gain offset in dB (-36 to +12 dB; <= -35.5 mutes cleanly to 0) */
+  gainDb: number;
 }
 
 export interface Track {
@@ -24,6 +34,10 @@ export interface Track {
   muted: boolean;
   solo: boolean;
   clips: AudioClip[];
+  /** Per-track voice automation / gain envelope keyframes (sorted by timeSec) */
+  gainEnvelope: GainPoint[];
+  /** Enable/bypass this track's gain envelope automation without losing points */
+  envelopeEnabled: boolean;
 }
 
 export interface MasteringSettings {
@@ -47,6 +61,10 @@ export interface MasteringSettings {
   preservePitch: boolean;
   /** Master bypass toggle (true = FX ON, false = RAW) */
   fxEnabled: boolean;
+  /** One-tap Voice & Volume Enhance toggle (Adobe Podcast style) */
+  enhanceEnabled: boolean;
+  /** Voice & Volume Enhance intensity (0 to 100) */
+  enhanceStrength: number;
 }
 
 export type PresetKey = 'bypass' | 'podcast_pro' | 'radio_voice' | 'clean_speech' | 'loud_crisp';
@@ -59,9 +77,6 @@ export interface CutRange {
 export interface ReviewLoop {
   startSec: number;
   endSec: number;
-  centerSec: number;
-  durationSec: 2 | 5 | 10;
-  label?: string;
 }
 
 export interface UndoSnapshot {
@@ -69,8 +84,10 @@ export interface UndoSnapshot {
   selectedTrackId: string | null;
   selectedClipId: string | null;
   playheadSec: number;
+  cutRange: CutRange | null;
+  reviewLoop: ReviewLoop | null;
 }
 
-export type MobileTab = 'timeline' | 'mixer' | 'dial' | 'export';
+export type MobileTab = 'timeline' | 'envelope' | 'dial' | 'export';
 
 export type Mp3Bitrate = 128 | 192 | 320;
